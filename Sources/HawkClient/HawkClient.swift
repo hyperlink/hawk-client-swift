@@ -8,6 +8,26 @@ public enum HawkEvent {
     case connectionState(isConnected: Bool, headers: [String:String]? = nil)
 }
 
+public actor HawkSubscriptions {
+    private var topics: Set<String> = Set()
+    
+    func getAll() -> Set<String> {
+        return topics
+    }
+    
+    func add(_ topic: String) {
+        topics.insert(topic)
+    }
+    
+    func removeAll() {
+        topics.removeAll(keepingCapacity: true)
+    }
+    
+    func addAll(_ newTopics: Set<String>) {
+        topics.formUnion(newTopics)
+    }
+}
+
 public class HawkClient: WebSocketDelegate {
     public enum HawkError: Error {
         case unableToCreateChannel(message: String, statusCode: Int?)
@@ -30,7 +50,9 @@ public class HawkClient: WebSocketDelegate {
 
     private var authToken: String
     private var host: String
-    public private(set) var subscribedTopics: Set<String> = Set()
+    
+    private let subscriptions = HawkSubscriptions()
+
     private var socket: WebSocket?
     private var heartbeatTimer: Timer?
 
@@ -284,9 +306,9 @@ public class HawkClient: WebSocketDelegate {
             do {
                 let result = try JSONDecoder().decode(SubscriptionResponse.self, from: data)
                 for entity in result.entities {
-                    subscribedTopics.insert(entity.id)
+                    await subscriptions.add(entity.id)
                 }
-                return subscribedTopics
+                return await getSubscribedTopics()
             } catch {
                 throw HawkError.unableToSubscribeToTopics(message: "Response decode error \(error.localizedDescription)", statusCode: nil)
             }
@@ -294,12 +316,16 @@ public class HawkClient: WebSocketDelegate {
             throw HawkError.missingChannel
         }
     }
+    
+    public func getSubscribedTopics() async -> Set<String> {
+        return await subscriptions.getAll()
+    }
 
     private func renewChannel() async throws {
         do {
             try await createChannel()
-            let topicsToSubscribeTo = subscribedTopics
-            subscribedTopics.removeAll(keepingCapacity: true)
+            let topicsToSubscribeTo = await subscriptions.getAll()
+            await subscriptions.removeAll()
             let _ = try await subscribeToTopics(topics: topicsToSubscribeTo)
             try createAndConnectSocket()
         } catch {
