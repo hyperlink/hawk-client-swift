@@ -1,71 +1,176 @@
 # HawkClient
 
-Hawk Client for iOS/MacOS written in Swift
+A Swift WebSocket notification client for iOS, macOS, and tvOS. Connects to Hawk notification services with automatic reconnection, network awareness, and Combine-based event streaming.
+
+## Requirements
+
+- Swift 5.7+
+- iOS 16+ / macOS 12+ / tvOS 13+
 
 ## Features
 
-* Subscribe to any topics and receive notification events in flexible [swifty JSON](https://github.com/SwiftyJSON/SwiftyJSON) format
-* Automatically attempts to reconnect after being disconnected
-* Listens to missed heartbeats and will reconnect if needed
+- Subscribe to notification topics and receive events as [SwiftyJSON](https://github.com/SwiftyJSON/SwiftyJSON) values
+- Automatic reconnection with exponential backoff
+- Network reachability awareness — pauses reconnection when offline, resumes when connectivity returns
+- Suspend/wake handling — detects app backgrounding and stale connections on resume
+- Heartbeat monitoring with automatic reconnection on missed heartbeats
+- Channel management with automatic renewal on expiration
+- Combine publishers for notifications, socket events, state transitions, network status, and connection health
+- Optional connection lifecycle hooks
+- Optional telemetry for connection health metrics
 
-## Usage
-
-### Steps
-
-1. Create a client
-2. Subscribe to a topic or topics by calling async/await method `subscribeToTopics(Set<String> topics)` this will implicitly create a channel.
-3. Listen to events using the `notificationMessage` [publisher](https://developer.apple.com/documentation/combine/publisher)
-
-    Publisher will publish `EventPayload` struct made from a `topic` and [swifty JSON](https://github.com/SwiftyJSON/SwiftyJSON) `message` attributes
-
-```swift
-    public struct EventPayload {
-        public let topic: String
-        public let message: JSON
-    }
-```
-
-4. Listen to socket events using the `socketEvent` [publisher](https://developer.apple.com/documentation/combine/publisher)
-
-### Example
-
-```swift
-func connectToHawk() async throws {
-    let hawkClient = HawkClient(token: myAuthToken , host: "mypurecloud.com")
-    let topics = try await hawkClient.subscribeToTopics(topics: Set(["v2.users.1ef53ada-ef64-4edf-a711-9970a534c7aa.presence"])))
-    hawkClient.notificationMessage.sink(receiveValue: { payload in
-        if payload.topic.hasSuffix(".presence") {
-            // Do something with the eventBody
-            payload.message["eventBody"]
-        } else {
-            self.logger.error("Unknown topic \(payload.topic)")
-        }
-    }).store(in: &cancellables)
-    try hawkClient.connect()
-}
-```
 ## Install
-
-Requires Swift 5 and Xcode 14
 
 ### Swift Package Manager
 
-Add the project as a dependency to your Package.swift:
 ```swift
-// swift-tools-version:4.2
-
-import PackageDescription
-
-let package = Package(
-    name: "hawkclient-test",
-    products: [
-        .executable(name: "hawkclient-test", targets: ["YourTargetName"])
-    ],
-    dependencies: [
-        .package(url: "https://github.com/hyperlink/hawk-client-swift", .upToNextMinor(from: "1.0.0"))
-    ],
-    targets: [
-        .target(name: "YourTargetName", dependencies: ["HawkClient"], path: "./Path/To/Your/Sources")
-    ]
-)
+dependencies: [
+    .package(url: "https://github.com/hyperlink/hawk-client-swift", .upToNextMinor(from: "3.0.0"))
+]
 ```
+
+## Migration from 2.x
+
+Three breaking changes to be aware of:
+
+**1. `connect()` is now `async throws`**
+
+```swift
+// Before
+try hawkClient.connect()
+
+// After
+try await hawkClient.connect()
+```
+
+**2. `HawkClientConfiguration.init` is now `throws`**
+
+```swift
+// Before
+let config = HawkClientConfiguration(heartbeatTimeout: 60)
+
+// After
+let config = try HawkClientConfiguration(heartbeatTimeout: 60)
+```
+
+The `.default` static property is unchanged and non-throwing.
+
+**3. New `HawkError` cases**
+
+If you have an exhaustive `switch` over `HawkError`, add cases for:
+- `.invalidConfiguration(String)`
+- `.networkUnavailable`
+- `.connectionTimeout`
+- `.suspendedState`
+- `.userDisconnected`
+
+## Usage
+
+### Basic setup
+
+```swift
+let client = HawkClient(token: myAuthToken, host: "mypurecloud.com")
+
+// Subscribe to topics (implicitly creates a channel)
+let topics = try await client.subscribeToTopics(topics: ["v2.users.abc123.presence"])
+
+// Listen for notification messages
+client.notificationMessage
+    .sink { payload in
+        print("Topic: \(payload.topic)")
+        print("Body: \(payload.message["eventBody"])")
+    }
+    .store(in: &cancellables)
+
+// Connect
+try await client.connect()
+```
+
+### Custom configuration
+
+```swift
+let config = try HawkClientConfiguration(
+    heartbeatTimeout: 60,           // seconds, 5–300 (default: 35)
+    connectionTimeout: 15,          // seconds, 5–60 (default: 10)
+    maxReconnectionAttempts: 10,    // nil = unlimited (default: nil)
+    minBackoffDelay: 1.0,           // seconds (default: 1.0)
+    maxBackoffDelay: 120.0,         // seconds (default: 300.0)
+    enableTelemetry: true           // default: true
+)
+
+let client = HawkClient(token: myAuthToken, host: "mypurecloud.com", configuration: config)
+```
+
+### Observing connection state
+
+```swift
+// State transitions (connecting, connected, reconnecting, suspended, failed, disconnected)
+client.stateTransition
+    .sink { event in
+        print("\(event.from) → \(event.to) after \(event.duration)s: \(event.reason)")
+    }
+    .store(in: &cancellables)
+
+// Network reachability changes
+client.networkStatus
+    .sink { event in
+        print("Network: \(event.previousStatus) → \(event.status)")
+    }
+    .store(in: &cancellables)
+
+// Connection health degradation (fires after 5+ consecutive failures)
+client.connectionHealth
+    .sink { event in
+        if event.isDegraded {
+            print("Degraded after \(event.consecutiveFailures) failures: \(event.message)")
+        }
+    }
+    .store(in: &cancellables)
+
+// Raw socket events (connected/disconnected/error)
+client.socketEvent
+    .sink { event in
+        switch event {
+        case .connectionState(let isConnected, _): print("Connected: \(isConnected)")
+        case .error(let error): print("Error: \(error)")
+        }
+    }
+    .store(in: &cancellables)
+```
+
+### Lifecycle hooks
+
+```swift
+client.lifecycleHooks.beforeConnection = {
+    print("Connecting...")
+}
+client.lifecycleHooks.afterConnection = { success in
+    print("Connection \(success ? "established" : "failed")")
+}
+client.lifecycleHooks.onError = { error in
+    print("Error: \(error)")
+}
+```
+
+### Telemetry
+
+```swift
+if let metrics = await client.getConnectionMetrics() {
+    print("Attempts: \(metrics.totalConnectionAttempts)")
+    print("Successes: \(metrics.successfulConnections)")
+    print("Failures: \(metrics.failedConnections)")
+    print("Reconnections: \(metrics.reconnectionCount)")
+    print("Avg duration: \(metrics.averageConnectionDuration)s")
+}
+
+// Reset counters
+await client.resetConnectionMetrics()
+```
+
+### Disconnect
+
+```swift
+await client.disconnect()
+```
+
+Calling `disconnect()` suppresses all automatic reconnection. Call `connect()` again to reconnect.

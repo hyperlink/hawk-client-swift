@@ -38,6 +38,12 @@ public class HawkClient: WebSocketDelegate {
         case invalidMessage(message: String)
         case topicError(message: String)
         case clientError(message: String)
+        case invalidConfiguration(String)
+        case networkUnavailable
+        case connectionTimeout
+        case suspendedState
+        /// Thrown when a connection attempt is rejected because the user explicitly disconnected
+        case userDisconnected
     }
 
     public struct EventPayload {
@@ -57,6 +63,46 @@ public class HawkClient: WebSocketDelegate {
     private var heartbeatTimer: Timer?
 
     private var userDisconnect = false
+    
+    // Configuration and lifecycle hooks
+    public let configuration: HawkClientConfiguration
+    public var lifecycleHooks = ConnectionLifecycleHooks()
+    
+    // Connection manager for resilience features
+    private var connectionManager: ConnectionManager?
+    
+    // Track if this is a reconnection for subscription preservation
+    private var isReconnection = false
+    private var wasConnectedBefore = false
+    /// Set when the user explicitly calls disconnect() — suppresses auto-reconnect on wake/network restore
+    private var userIntentDisconnected = false
+    
+    /// Actor-isolated readiness gate. Serializes all reads/writes to readiness state,
+    /// eliminating data races on concurrent connect() calls during startup.
+    private actor ReadinessGate {
+        private var isReady = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        
+        func resolve() {
+            isReady = true
+            let pending = waiters
+            waiters.removeAll()
+            for c in pending { c.resume() }
+        }
+        
+        func wait() async {
+            guard !isReady else { return }
+            await withCheckedContinuation { continuation in
+                if isReady {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+    }
+    
+    private let readinessGate = ReadinessGate()
 
     public var notificationMessage: AnyPublisher<EventPayload, Never> {
         internalNotificationMessage.eraseToAnyPublisher()
@@ -64,21 +110,81 @@ public class HawkClient: WebSocketDelegate {
     public var socketEvent: AnyPublisher<HawkEvent, Never> {
         internalSocketEvent.eraseToAnyPublisher()
     }
+    
+    // New publishers for resilience events
+    public var stateTransition: AnyPublisher<StateTransitionEvent, Never> {
+        internalStateTransition.eraseToAnyPublisher()
+    }
+    public var networkStatus: AnyPublisher<NetworkStatusEvent, Never> {
+        internalNetworkStatus.eraseToAnyPublisher()
+    }
+    public var connectionHealth: AnyPublisher<ConnectionHealthEvent, Never> {
+        internalConnectionHealth.eraseToAnyPublisher()
+    }
 
     private let internalSocketEvent = PassthroughSubject<HawkEvent, Never>()
     private let internalNotificationMessage = PassthroughSubject<EventPayload, Never>()
+    private let internalStateTransition = PassthroughSubject<StateTransitionEvent, Never>()
+    private let internalNetworkStatus = PassthroughSubject<NetworkStatusEvent, Never>()
+    private let internalConnectionHealth = PassthroughSubject<ConnectionHealthEvent, Never>()
 
     // constants
-    private let heartbeatTimeoutSeconds = 35.0
     private let topicLimit = 1000
     private let hawkServicePrefix = "streaming"
     private let apiPrefix = "api"
     private let userAgent = "Swift Hawk Client/1.0"
     private let systemTopics = ["channel.metadata", "v2.system.socket_closing"]
 
-    public init(token: String, host: String) {
+    public init(token: String, host: String, configuration: HawkClientConfiguration = .default) {
         self.authToken = token
         self.host = host
+        self.configuration = configuration
+        
+        // Initialize ConnectionManager. Delegate/callbacks must be wired before connect()
+        // can proceed. We use a CheckedContinuation barrier: connect() awaits awaitReady(),
+        // which suspends until the setup Task below resolves the continuation.
+        let manager = ConnectionManager(configuration: configuration)
+        self.connectionManager = manager
+        
+        Task { [weak self] in
+            guard let self = self else { return }
+            await manager.setDelegate(self)
+            await manager.onStateTransition { [weak self] event in
+                self?.internalStateTransition.send(event)
+            }
+            await manager.onNetworkStatus { [weak self] event in
+                self?.internalNetworkStatus.send(event)
+            }
+            await manager.onConnectionHealth { [weak self] event in
+                self?.internalConnectionHealth.send(event)
+            }
+            // Signal that the manager is fully wired — unblocks any pending connect() calls
+            self.resolveReady()
+        }
+    }
+    
+    deinit {
+        // Cancel timers and close socket synchronously
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+        socket?.delegate = nil
+        socket?.disconnect()
+        socket = nil
+        // Shut down ConnectionManager monitors asynchronously
+        let manager = connectionManager
+        Task {
+            await manager?.shutdown()
+        }
+    }
+
+    private func resolveReady() {
+        Task { await readinessGate.resolve() }
+    }
+    
+    /// Suspends until ConnectionManager delegate and callbacks are fully wired.
+    /// Actor-isolated — safe for any number of concurrent connect() callers.
+    private func awaitReady() async {
+        await readinessGate.wait()
     }
 
     private func createAuthedUrlRequest(url: URL) -> URLRequest {
@@ -116,8 +222,11 @@ public class HawkClient: WebSocketDelegate {
 
     private func createAndConnectSocket() throws {
         if let channelDetails {
+            guard let url = URL(string: channelDetails.connectURI) else {
+                throw HawkError.clientError(message: "Invalid WebSocket URI: \(channelDetails.connectURI)")
+            }
             closeSocket()
-            let request = URLRequest(url: URL(string: channelDetails.connectURI)!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
             socket = WebSocket(request: request)
             if let socket {
                 socket.delegate = self
@@ -128,26 +237,63 @@ public class HawkClient: WebSocketDelegate {
         }
     }
 
-    public func connect(renewExpired: Bool = true) throws {
+    public func connect(renewExpired: Bool = true) async throws {
+        // Ensure ConnectionManager delegate/callbacks are fully wired before proceeding.
+        // This eliminates the init race: if connect() is called immediately after init,
+        // it will suspend here until the setup Task completes.
+        await awaitReady()
+        
+        // Invoke beforeConnection lifecycle hook — after readiness so it only fires
+        // when an actual transport attempt is about to happen, not during queued startup.
+        lifecycleHooks.beforeConnection?()
+        
+        // Clear both disconnect flags when user explicitly connects
+        userDisconnect = false
+        userIntentDisconnected = false
+        await connectionManager?.setUserIntentDisconnected(false)
+        
+        // Ensure channel exists and is valid
         if channelDetails == nil {
             throw HawkError.missingChannel
         }
 
         if !isValidChannel() {
             if renewExpired {
-                Task {
-                    try await renewChannel()
-                }
+                // Await renewal so caller gets a deterministic outcome
+                try await renewChannel()
+                // After successful renewal, fall through to connect
+            } else {
+                throw HawkError.expiredChannel
             }
-            throw HawkError.expiredChannel
         }
-        try createAndConnectSocket()
+        
+        // Delegate to ConnectionManager for resilient connection handling
+        try await connectionManager?.connect()
     }
 
     private func reconnect() {
+        guard !userIntentDisconnected && !userDisconnect else { return }
         socket?.disconnect()
         isConnected = false
-        try? connect()
+        Task { [weak self] in
+            guard let self = self else { return }
+            // Final atomic intent check — both local and manager-level — right before dispatch
+            guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+            let managerIntentDisconnected = await self.connectionManager?.isUserIntentDisconnected ?? false
+            guard !managerIntentDisconnected else { return }
+            let syntheticError = HawkError.clientError(message: "Reconnect triggered by heartbeat/server request")
+            // One final check after the await hop to manager
+            guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+            await self.connectionManager?.handleConnectionFailure(error: syntheticError)
+        }
+    }
+    
+    /// Returns true if the error is a user-intent rejection from ConnectionManager.
+    private func isUserIntentRejection(_ error: Error) -> Bool {
+        if let hawkError = error as? HawkError, case .userDisconnected = hawkError {
+            return true
+        }
+        return false
     }
 
     private func clearTimerIfExist() {
@@ -160,14 +306,16 @@ public class HawkClient: WebSocketDelegate {
 
     private func startTimer() {
         clearTimerIfExist()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: heartbeatTimeoutSeconds, repeats: false) {[weak self] _ in
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: configuration.heartbeatTimeout, repeats: false) {[weak self] _ in
             print("Hawk heartbeat expired!")
             self?.reconnect()
         }
     }
 
-    public func disconnect() {
+    public func disconnect() async {
         userDisconnect = true
+        userIntentDisconnected = true
+        await connectionManager?.handleUserDisconnect()
         socket?.disconnect()
     }
 
@@ -179,6 +327,35 @@ public class HawkClient: WebSocketDelegate {
             print("websocket is connected: \(headers)")
             startTimer()
             userDisconnect = false
+            
+            // Check if this is a reconnection and resubscribe to preserved topics
+            if isReconnection && wasConnectedBefore {
+                Task {
+                    let preservedTopics = await subscriptions.getAll()
+                    if !preservedTopics.isEmpty {
+                        print("Resubscribing to \(preservedTopics.count) preserved topics after reconnection")
+                        do {
+                            // Clear subscriptions before resubscribing to avoid duplicates
+                            await subscriptions.removeAll()
+                            let _ = try await subscribeToTopics(topics: preservedTopics)
+                        } catch {
+                            print("Failed to resubscribe to preserved topics: \(error)")
+                        }
+                    }
+                    isReconnection = false
+                }
+            }
+            
+            // Mark that we've been connected at least once
+            wasConnectedBefore = true
+            
+            // Notify ConnectionManager of successful connection
+            Task {
+                await connectionManager?.handleConnectionSuccess()
+            }
+            
+            // Invoke afterConnection lifecycle hook with success
+            lifecycleHooks.afterConnection?(true)
 
         case .disconnected(let reason, let code):
             isConnected = false
@@ -187,14 +364,38 @@ public class HawkClient: WebSocketDelegate {
             clearTimerIfExist()
 
             if !userDisconnect && channelDetails != nil {
-                // unexpected disconnect from an expired channel
+                // Mark as reconnection to trigger subscription preservation
+                isReconnection = true
+                
                 if !isValidChannel() {
-                    Task {
-                        try? await renewChannel()
+                    // Expired channel: renew first, then trigger recovery via unified pipeline
+                    Task { [weak self] in
+                        guard let self = self else { return }
+                        guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+                        do {
+                            try await self.renewChannel()
+                        } catch {
+                            guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+                            if self.isUserIntentRejection(error) { return }
+                            await self.connectionManager?.handleConnectionFailure(error: error)
+                            return
+                        }
+                        // Renewal succeeded — trigger reconnect via unified failure pipeline
+                        guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+                        let managerIntentDisconnected = await self.connectionManager?.isUserIntentDisconnected ?? false
+                        guard !managerIntentDisconnected else { return }
+                        let syntheticError = HawkError.clientError(message: "Reconnect after channel renewal")
+                        await self.connectionManager?.handleConnectionFailure(error: syntheticError)
                     }
                 } else {
-                    DispatchQueue.global().async {
-                        try? self.connect()
+                    // Valid channel: trigger reconnect via unified failure pipeline
+                    Task { [weak self] in
+                        guard let self = self else { return }
+                        guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+                        let managerIntentDisconnected = await self.connectionManager?.isUserIntentDisconnected ?? false
+                        guard !managerIntentDisconnected else { return }
+                        let syntheticError = HawkError.clientError(message: "Reconnect after unexpected disconnect")
+                        await self.connectionManager?.handleConnectionFailure(error: syntheticError)
                     }
                 }
             }
@@ -234,26 +435,46 @@ public class HawkClient: WebSocketDelegate {
             handleError(error)
             isConnected = false
             internalSocketEvent.send(.connectionState(isConnected: isConnected))
-            if let error {
-                internalSocketEvent.send(.error(error: error))
-            }
             clearTimerIfExist()
+            
+            // Normalize HTTP upgrade errors into typed HawkErrors before routing through manager.
+            // This ensures 401 triggers channel renewal and all paths go through one coordinator.
+            let effectiveError: Error
             if let upgradeError = error as? Starscream.HTTPUpgradeError {
                 switch upgradeError {
                 case .notAnUpgrade(let statusCode, _):
-                    if statusCode == 401 {
-                        Task {
-                            try? await self.renewChannel()
-                        }
-                        break
-                    }
-                    print("StatusCode \(statusCode)")
-                    fallthrough
+                    effectiveError = HawkError.unableToCreateChannel(
+                        message: "HTTP upgrade failed with status \(statusCode)",
+                        statusCode: statusCode
+                    )
                 case .invalidData:
-                    print("Invalid Data")
-                    try? self.createAndConnectSocket()
+                    effectiveError = HawkError.clientError(message: "Invalid WebSocket upgrade data")
+                }
+            } else {
+                effectiveError = error ?? HawkError.clientError(message: "Unknown WebSocket error")
+            }
+            
+            internalSocketEvent.send(.error(error: effectiveError))
+            
+            // Mark as reconnection for subscription preservation
+            isReconnection = true
+            
+            // Route failures through ConnectionManager, but only if user hasn't explicitly disconnected.
+            // Teardown-triggered errors (e.g. socket closed during disconnect) should not enter retry pipeline.
+            // Re-validate intent inside the Task to close the TOCTOU window between the outer guard and dispatch.
+            if !userDisconnect && !userIntentDisconnected {
+                Task { [weak self] in
+                    guard let self = self else { return }
+                    // Re-check intent after the async hop — disconnect may have been called in the gap
+                    guard !self.userDisconnect && !self.userIntentDisconnected else { return }
+                    let managerIntentDisconnected = await self.connectionManager?.isUserIntentDisconnected ?? false
+                    guard !managerIntentDisconnected else { return }
+                    await self.connectionManager?.handleConnectionFailure(error: effectiveError)
                 }
             }
+            
+            // Invoke afterConnection lifecycle hook with failure
+            lifecycleHooks.afterConnection?(false)
 
         case .peerClosed:
             print("peerClosed")
@@ -299,6 +520,9 @@ public class HawkClient: WebSocketDelegate {
                 } else {
                     throw HawkError.unableToSubscribeToTopics(message: "unable to get status code", statusCode: nil)
                 }
+            } catch let hawkError as HawkError {
+                // Preserve typed HawkErrors (e.g. invalidToken) — do not downgrade to generic
+                throw hawkError
             } catch {
                 throw HawkError.unableToSubscribeToTopics(message: error.localizedDescription, statusCode: nil)
             }
@@ -322,15 +546,13 @@ public class HawkClient: WebSocketDelegate {
     }
 
     private func renewChannel() async throws {
-        do {
-            try await createChannel()
-            let topicsToSubscribeTo = await subscriptions.getAll()
-            await subscriptions.removeAll()
-            let _ = try await subscribeToTopics(topics: topicsToSubscribeTo)
-            try createAndConnectSocket()
-        } catch {
-            throw HawkError.clientError(message: error.localizedDescription)
-        }
+        // Rethrow original typed errors (e.g. invalidToken) so callers can distinguish
+        // auth failures (non-retryable) from transient transport errors (retryable).
+        try await createChannel()
+        let topicsToSubscribeTo = await subscriptions.getAll()
+        await subscriptions.removeAll()
+        let _ = try await subscribeToTopics(topics: topicsToSubscribeTo)
+        // Do NOT call createAndConnectSocket() here — the caller (connect path) handles transport
     }
 
     private func getChannel() async throws -> ChannelResponse {
@@ -380,9 +602,94 @@ public class HawkClient: WebSocketDelegate {
                 } catch {
                     throw HawkError.unableToCreateChannel(message: "Unable to decode response", statusCode: nil)
                 }
+            } else {
+                throw HawkError.unableToCreateChannel(message: "Unexpected response type (not HTTP)", statusCode: nil)
             }
+        } catch let hawkError as HawkError {
+            // Preserve typed HawkErrors (e.g. invalidToken) — do not downgrade to generic
+            throw hawkError
         } catch {
             throw HawkError.unableToCreateChannel(message: error.localizedDescription, statusCode: nil)
         }
     }
 }
+
+// MARK: - ConnectionManagerDelegate
+
+extension HawkClient: ConnectionManagerDelegate {
+    func performConnection() {
+        // Execute existing connection logic
+        do {
+            try createAndConnectSocket()
+        } catch {
+            // Report error through ConnectionManager
+            Task {
+                await connectionManager?.handleConnectionFailure(error: error)
+            }
+        }
+    }
+    
+    func closeStaleConnection() {
+        // Close and cleanup WebSocket for stale connections
+        closeSocket()
+        clearTimerIfExist()
+        isConnected = false
+    }
+    
+    func pauseHeartbeat() {
+        // Stop heartbeat timer when suspended
+        clearTimerIfExist()
+    }
+    
+    func reportError(_ error: ErrorReportingHandler.EnrichedError) {
+        // Publish enriched error through socketEvent publisher
+        internalSocketEvent.send(.error(error: error.originalError))
+        
+        // Invoke error lifecycle hook if registered
+        lifecycleHooks.onError?(error.originalError)
+    }
+    
+    func attemptChannelRenewal() {
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                try await self.renewChannel()
+            } catch {
+                guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+                if self.isUserIntentRejection(error) { return }
+                await self.connectionManager?.handleConnectionFailure(error: error)
+                return
+            }
+            // Renewal succeeded — route through unified recovery pipeline (not direct connect)
+            // so state machine transitions correctly before the next connect attempt
+            guard !self.userIntentDisconnected && !self.userDisconnect else { return }
+            let managerIntentDisconnected = await self.connectionManager?.isUserIntentDisconnected ?? false
+            guard !managerIntentDisconnected else { return }
+            let syntheticError = HawkError.clientError(message: "Reconnect after channel renewal (401 recovery)")
+            await self.connectionManager?.handleConnectionFailure(error: syntheticError)
+        }
+    }
+}
+
+// MARK: - Public Telemetry API
+
+extension HawkClient {
+    /// Retrieves current connection health metrics
+    ///
+    /// Returns telemetry data including connection attempts, successes, failures,
+    /// reconnection count, average connection duration, and state durations.
+    ///
+    /// - Returns: Connection metrics if telemetry is enabled, nil otherwise
+    public func getConnectionMetrics() async -> TelemetryCollector.ConnectionMetrics? {
+        return await connectionManager?.getMetrics()
+    }
+    
+    /// Resets all connection health metrics to initial state
+    ///
+    /// Clears all counters, durations, and accumulated telemetry data.
+    /// Useful for testing or when starting a new monitoring period.
+    public func resetConnectionMetrics() async {
+        await connectionManager?.resetMetrics()
+    }
+}
+
