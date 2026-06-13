@@ -41,6 +41,27 @@ actor ConnectionManager {
     /// Flag indicating if a reconnection is currently scheduled
     private var isReconnectionScheduled = false
     
+    /// Number of connection-failure handlers currently in flight. Incremented synchronously on
+    /// entry to `handleConnectionFailure` (before any `await`) and decremented on exit; because the
+    /// actor runs one synchronous slice at a time, a duplicate failure for the same teardown sees a
+    /// non-zero count and is dropped before it records a phantom failure or schedules a redundant
+    /// reconnection. A counter (not a flag) avoids the reentrancy hole where one handler's exit
+    /// could clear another handler's in-progress guard.
+    private var activeFailureHandlers = 0
+
+    /// Number of channel renewals currently in flight. A renewal is dispatched fire-and-forget to
+    /// the delegate (`attemptChannelRenewal`) and runs on its own Task, so `handleConnectionFailure`
+    /// returns — and `activeFailureHandlers` drops back to zero — long before the renewal finishes.
+    /// Without a separate gate, a second 401 from the SAME transport attempt that arrives a few
+    /// milliseconds later would no longer be seen as recovery-in-progress: it would record another
+    /// (phantom) failure and spawn another renewal trigger. This counter keeps "recovery in
+    /// progress" true for the whole renewal window. Incremented synchronously in `triggerRenewal()`
+    /// (before the next failure can be processed) and decremented when the client reports completion.
+    /// Balanced 1:1: every `triggerRenewal()` dispatch results in exactly ONE completion call — either
+    /// `completeRenewal(outcome:)` (terminal success/failure, which routes the outcome) or
+    /// `renewalDidFinish()` (an abort with no outcome, e.g. the user disconnected mid-renewal).
+    private var renewalsInFlight = 0
+    
     /// Flag indicating the user explicitly disconnected — suppresses auto-reconnect
     private var userIntentDisconnected = false
     
@@ -206,6 +227,31 @@ actor ConnectionManager {
     /// - Schedules reconnection if the error is retryable
     /// - Transitions to failed state if the error is not retryable
     func handleConnectionFailure(error: Error) async {
+        // Deduplicate redundant failures from the same teardown BEFORE counting or scheduling.
+        // peerClosed + disconnected (+ a trailing transport error) routinely fire together; without
+        // this they each record a failure, inflating the consecutive-failure count and prematurely
+        // tripping degraded/max-attempt behavior.
+        // A transport auth error is a 401 from the socket upgrade / channel HTTP calls — the signal
+        // that the channel needs renewing. It is distinct from `.invalidToken`, which is what a
+        // renewal's OWN create/subscribe call throws on failure: re-triggering renewal for that
+        // would loop, so a renewal's terminal `.invalidToken` falls through to normal scheduling.
+        let isTransportAuthError = ConnectionManager.isTransportAuthError(error)
+        let recoveryInProgress = activeFailureHandlers > 0 || isReconnectionScheduled || renewalsInFlight > 0
+        if recoveryInProgress {
+            // A recovery is already underway (a duplicate failure is in flight, a reconnection is
+            // scheduled, or a renewal is running). A duplicate non-auth failure is dropped entirely.
+            // A transport auth (401) failure is NOT re-counted either (close + 401, or serial 401s,
+            // for one transport attempt must not count as multiple failures), but it still
+            // (idempotently) re-arms channel renewal so a token problem surfaced mid-recovery isn't
+            // ignored. renewChannel() is single-flight, so the repeat trigger coalesces.
+            if isTransportAuthError {
+                triggerRenewal()
+            }
+            return
+        }
+        activeFailureHandlers += 1
+        defer { activeFailureHandlers -= 1 }
+        
         await backoffStrategy.recordFailure()
         await telemetry?.recordConnectionFailure(reason: error.localizedDescription)
         
@@ -232,7 +278,7 @@ actor ConnectionManager {
             case .unableToCreateChannel(_, let statusCode), .unableToSubscribeToTopics(_, let statusCode):
                 if statusCode == 401 {
                     // Authentication error - delegate should attempt channel renewal
-                    delegate?.attemptChannelRenewal()
+                    triggerRenewal()
                     return
                 } else if statusCode == 503 {
                     // Server unavailable - apply maximum backoff delay
@@ -422,6 +468,63 @@ actor ConnectionManager {
         isReconnectionScheduled = false
     }
     
+    /// Whether the error is a *transport* authentication failure — a 401 from the socket upgrade or
+    /// the channel HTTP calls — that signals the channel needs renewing. This is intentionally NOT
+    /// `.invalidToken`: that case is what a renewal's own create/subscribe throws when it fails, and
+    /// re-triggering renewal for it (instead of letting it fall through to backoff scheduling) would
+    /// create a renewal loop.
+    private static func isTransportAuthError(_ error: Error) -> Bool {
+        guard let hawkError = error as? HawkClient.HawkError else { return false }
+        switch hawkError {
+        case .unableToCreateChannel(_, let statusCode), .unableToSubscribeToTopics(_, let statusCode):
+            return statusCode == 401
+        default:
+            return false
+        }
+    }
+
+    /// Dispatches a single-flight channel renewal to the delegate and marks a renewal as in flight
+    /// for the duration. The increment happens synchronously (before this actor slice yields) so a
+    /// concurrent/serial duplicate failure for the same teardown sees `renewalsInFlight > 0` and is
+    /// coalesced instead of recording a phantom failure. Balanced by exactly one completion call from
+    /// the client's renewal Task — `completeRenewal(outcome:)` (terminal) or `renewalDidFinish()`
+    /// (abort). If there is no delegate there is nothing to renew (and no Task will ever report
+    /// completion), so we must not increment — guarding against a stuck count.
+    private func triggerRenewal() {
+        guard let delegate else { return }
+        renewalsInFlight += 1
+        delegate.attemptChannelRenewal()
+    }
+
+    /// Closes a renewal window WITHOUT routing an outcome. Called by the client when it dispatched a
+    /// renewal but decides not to act on the result (e.g. the user disconnected mid-renewal). Exactly
+    /// one of `renewalDidFinish()` or `completeRenewal(outcome:)` is called per `triggerRenewal()`
+    /// dispatch, keeping `renewalsInFlight` balanced.
+    func renewalDidFinish() {
+        if renewalsInFlight > 0 { renewalsInFlight -= 1 }
+    }
+
+    /// Routes the terminal outcome of a dispatched channel renewal — a synthetic reconnect error on
+    /// success, or the renewal's own error on failure. Called exactly once per `triggerRenewal()`
+    /// dispatch (the alternative being `renewalDidFinish()`).
+    ///
+    /// A renewal's conclusion is a FRESH recovery decision, not a redundant copy of the close that
+    /// kicked it off, so it must NOT be coalesced away. Two things make that true here:
+    /// 1. The renewal window is closed first (`renewalsInFlight` decremented).
+    /// 2. The reconnection scheduled by the originating close is now stale (it predates the renewal),
+    ///    so it is cancelled. Otherwise `isReconnectionScheduled` would make `handleConnectionFailure`
+    ///    treat this outcome as a duplicate teardown and silently drop it — leaving the client waiting
+    ///    out the old backoff on success, or never surfacing a terminal `.invalidToken` on failure.
+    ///
+    /// With both cleared, the outcome flows through the normal failure pipeline: success reschedules a
+    /// reconnect promptly with the renewed channel; a failure is recorded and either retried or
+    /// surfaced as terminal per its retryability.
+    func completeRenewal(outcome error: Error) async {
+        if renewalsInFlight > 0 { renewalsInFlight -= 1 }
+        cancelReconnection()
+        await handleConnectionFailure(error: error)
+    }
+    
     // MARK: - Private Reconnection Cancellation
     
     /// Cancels any scheduled reconnection attempt (public entry point for disconnect)
@@ -604,3 +707,24 @@ actor ConnectionManager {
         await telemetry?.reset()
     }
 }
+
+#if DEBUG
+// MARK: - Test Seams (DEBUG only — not part of the public API)
+//
+// These let recovery accounting be exercised deterministically without depending on real network
+// reachability (which gates whether a reconnection actually schedules).
+extension ConnectionManager {
+    /// Whether a reconnection is currently scheduled.
+    var _isReconnectionScheduledForTesting: Bool { isReconnectionScheduled }
+
+    /// Number of channel renewals currently counted as in flight.
+    var _renewalsInFlightForTesting: Int { renewalsInFlight }
+
+    /// Simulate a reconnection already scheduled by a prior generic close, without spinning up a real
+    /// backoff timer (so the "renewal completes while a reconnect is pending" ordering is testable).
+    func _simulatePendingReconnectionForTesting() { isReconnectionScheduled = true }
+
+    /// Simulate a renewal dispatch being in flight, as `triggerRenewal()` would account for it.
+    func _simulateRenewalInFlightForTesting() { renewalsInFlight += 1 }
+}
+#endif

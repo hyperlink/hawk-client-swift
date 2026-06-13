@@ -26,6 +26,6 @@ let package = Package(
             dependencies: ["Starscream", "SwiftyJSON"]),
         .testTarget(
             name: "HawkClientTests",
-            dependencies: ["HawkClient"]),
+            dependencies: ["HawkClient", "Starscream"]),
     ]
 )
