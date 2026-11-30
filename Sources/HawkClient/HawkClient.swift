@@ -85,6 +85,7 @@ public class HawkClient: WebSocketDelegate {
     #if DEBUG
     /// Backing storage for the `_renewalWorkOverride` test seam. Guarded by `stateLock`.
     private var _renewalWorkOverrideStorage: (@Sendable () async throws -> Void)?
+    private var _timerClearObserverStorage: (@Sendable (Bool) -> Void)?
     #endif
 
     private var host: String
@@ -248,8 +249,15 @@ public class HawkClient: WebSocketDelegate {
     }
     
     deinit {
-        // Cancel timers and close socket synchronously
-        heartbeatTimer?.invalidate()
+        // Cancel timers and close socket synchronously. The timer was scheduled on the main run
+        // loop, so it must be invalidated there (deinit may run on any thread).
+        if let timer = heartbeatTimer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async { timer.invalidate() }
+            }
+        }
         heartbeatTimer = nil
         socket?.delegate = nil
         socket?.disconnect()
@@ -412,7 +420,22 @@ public class HawkClient: WebSocketDelegate {
         return false
     }
 
+    /// Clears the heartbeat timer from any thread. `heartbeatTimer` is only touched on the main
+    /// thread (where Starscream delivers callbacks and the timer is scheduled), so off-main callers
+    /// hop with one non-blocking async block.
+    private func clearTimerOnMain() {
+        if Thread.isMainThread {
+            clearTimerIfExist()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.clearTimerIfExist() }
+        }
+    }
+
+    /// Main thread only.
     private func clearTimerIfExist() {
+        #if DEBUG
+        _timerClearObserver?(Thread.isMainThread)
+        #endif
         // clear previous timer
         if heartbeatTimer != nil {
             heartbeatTimer?.invalidate()
@@ -420,6 +443,7 @@ public class HawkClient: WebSocketDelegate {
         }
     }
 
+    /// Main thread only.
     private func startTimer() {
         clearTimerIfExist()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: configuration.heartbeatTimeout, repeats: false) {[weak self] _ in
@@ -797,13 +821,13 @@ extension HawkClient: ConnectionManagerDelegate {
     func closeStaleConnection() {
         // Close and cleanup WebSocket for stale connections
         closeSocket()
-        clearTimerIfExist()
+        clearTimerOnMain()
         setConnected(false)
     }
     
     func pauseHeartbeat() {
-        // Stop heartbeat timer when suspended
-        clearTimerIfExist()
+        // Stop heartbeat timer when suspended (called off-main by ConnectionManager.handleSuspend)
+        clearTimerOnMain()
     }
     
     func reportError(_ error: ErrorReportingHandler.EnrichedError) {
@@ -890,6 +914,15 @@ extension HawkClient {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _renewalWorkOverrideStorage }
         set { stateLock.lock(); defer { stateLock.unlock() }; _renewalWorkOverrideStorage = newValue }
     }
+
+    /// Test seam: called at the top of `clearTimerIfExist` with `Thread.isMainThread`.
+    var _timerClearObserver: (@Sendable (Bool) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _timerClearObserverStorage }
+        set { stateLock.lock(); defer { stateLock.unlock() }; _timerClearObserverStorage = newValue }
+    }
+
+    /// Test seam: runs the private `startTimer()`. Call on the main thread only.
+    func _startTimerForTesting() { startTimer() }
 }
 #endif
 
