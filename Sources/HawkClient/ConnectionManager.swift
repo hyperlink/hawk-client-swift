@@ -66,9 +66,9 @@ actor ConnectionManager {
     private var userIntentDisconnected = false
     
     /// Callbacks for event publishing
-    private var stateTransitionCallback: ((StateTransitionEvent) -> Void)?
-    private var networkStatusCallback: ((NetworkStatusEvent) -> Void)?
-    private var connectionHealthCallback: ((ConnectionHealthEvent) -> Void)?
+    private var stateTransitionCallback: (@Sendable (StateTransitionEvent) -> Void)?
+    private var networkStatusCallback: (@Sendable (NetworkStatusEvent) -> Void)?
+    private var connectionHealthCallback: (@Sendable (ConnectionHealthEvent) -> Void)?
     
     /// Track previous network status for event publishing
     private var previousNetworkStatus: ReachabilityMonitor.NetworkStatus = .unknown
@@ -100,19 +100,19 @@ actor ConnectionManager {
     
     /// Sets the callback for state transition events
     /// - Parameter callback: Closure to be called when state transitions occur
-    func onStateTransition(_ callback: @escaping (StateTransitionEvent) -> Void) {
+    func onStateTransition(_ callback: @escaping @Sendable (StateTransitionEvent) -> Void) {
         self.stateTransitionCallback = callback
     }
     
     /// Sets the callback for network status events
     /// - Parameter callback: Closure to be called when network status changes
-    func onNetworkStatus(_ callback: @escaping (NetworkStatusEvent) -> Void) {
+    func onNetworkStatus(_ callback: @escaping @Sendable (NetworkStatusEvent) -> Void) {
         self.networkStatusCallback = callback
     }
     
     /// Sets the callback for connection health events
     /// - Parameter callback: Closure to be called when connection health changes
-    func onConnectionHealth(_ callback: @escaping (ConnectionHealthEvent) -> Void) {
+    func onConnectionHealth(_ callback: @escaping @Sendable (ConnectionHealthEvent) -> Void) {
         self.connectionHealthCallback = callback
     }
     

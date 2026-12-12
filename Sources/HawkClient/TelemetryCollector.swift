@@ -6,7 +6,7 @@ import Foundation
 public actor TelemetryCollector {
     
     /// Structured metrics containing all connection health data
-    public struct ConnectionMetrics: Codable {
+    public struct ConnectionMetrics: Codable, Sendable {
         public var totalConnectionAttempts: Int = 0
         public var successfulConnections: Int = 0
         public var failedConnections: Int = 0

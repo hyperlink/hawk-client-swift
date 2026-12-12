@@ -15,8 +15,12 @@ actor SuspendWakeHandler {
     private var suspendHandler: (() -> Void)?
     private var wakeHandler: ((Bool) -> Void)? // Bool indicates if connection is stale
     
-    private var suspendObserver: NSObjectProtocol?
-    private var wakeObserver: NSObjectProtocol?
+    // Observer tokens are `NSObjectProtocol` (not `Sendable`). `nonisolated(unsafe)` only so the
+    // nonisolated `deinit` can read them: they are otherwise touched only from this actor's
+    // isolated methods, and `deinit` runs once no other reference to the actor exists, so the
+    // reads there can't race a write.
+    nonisolated(unsafe) private var suspendObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
     
     /// Starts monitoring application lifecycle events
     /// - Parameters:

@@ -35,20 +35,20 @@ final class IntegrationTests: XCTestCase {
     func testLifecycleHooksCanBeSet() throws {
         let client = HawkClient(token: "test-token", host: "test.example.com")
         
-        var beforeConnectionCalled = false
-        var afterConnectionCalled = false
-        var errorCalled = false
+        // Hooks are @Sendable (they run on the main thread and the manager actor), so record
+        // calls through a lock rather than captured vars.
+        let calls = Locked(Set<String>())
         
         client.lifecycleHooks.beforeConnection = {
-            beforeConnectionCalled = true
+            calls.withLock { _ = $0.insert("beforeConnection") }
         }
         
         client.lifecycleHooks.afterConnection = { success in
-            afterConnectionCalled = true
+            calls.withLock { _ = $0.insert("afterConnection") }
         }
         
         client.lifecycleHooks.onError = { error in
-            errorCalled = true
+            calls.withLock { _ = $0.insert("onError") }
         }
         
         XCTAssertNotNil(client.lifecycleHooks.beforeConnection)

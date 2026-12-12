@@ -1,7 +1,7 @@
 import Foundation
 
 /// Represents the current state of the WebSocket connection
-public enum ConnectionState: Equatable {
+public enum ConnectionState: Equatable, Sendable {
     case disconnected
     case connecting
     case connected
@@ -21,7 +21,7 @@ public enum ConnectionState: Equatable {
 }
 
 /// Represents a transition between connection states
-struct StateTransition {
+struct StateTransition: Sendable {
     let from: ConnectionState
     let to: ConnectionState
     let timestamp: Date

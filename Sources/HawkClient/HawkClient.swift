@@ -3,7 +3,7 @@ import Combine
 import Starscream
 import SwiftyJSON
 
-public enum HawkEvent {
+public enum HawkEvent: Sendable {
     case error(error: any Error)
     case connectionState(isConnected: Bool, headers: [String:String]? = nil)
 }
@@ -28,8 +28,13 @@ public actor HawkSubscriptions {
     }
 }
 
-public class HawkClient: WebSocketDelegate {
-    public enum HawkError: Error {
+/// A Genesys Cloud notifications ("Hawk") client.
+///
+/// `Sendable`: every stored property is a `let` of a `Sendable` type. All mutable state lives in
+/// `state` (a `Locked`), the coordinators are actors, and the Combine subjects are wrapped in
+/// `Subjects` (see its safety invariant). It can be shared with and awaited from any actor.
+public final class HawkClient: WebSocketDelegate, Sendable {
+    public enum HawkError: Error, Sendable {
         case unableToCreateChannel(message: String, statusCode: Int?)
         case unableToSubscribeToTopics(message: String, statusCode: Int?)
         case invalidToken
@@ -46,34 +51,88 @@ public class HawkClient: WebSocketDelegate {
         case userDisconnected
     }
 
-    public struct EventPayload {
+    /// A notification delivered on `notificationMessage`.
+    ///
+    /// Safety invariant for `@unchecked Sendable`: `topic` is a `String` and `message` is a
+    /// SwiftyJSON `JSON`, a value type that isn't declared `Sendable` only because its storage is
+    /// typed `Any`. Here it is always built by `JSON(parseJSON:)`, so that storage holds only the
+    /// immutable values `JSONSerialization` produces (strings, numbers, booleans, `NSNull`, and
+    /// arrays/dictionaries of those). Both fields are `let`, and copies of `JSON` never share
+    /// mutable state, so a payload can be read from any thread.
+    public struct EventPayload: @unchecked Sendable {
         public let topic: String
         public let message: JSON
     }
 
-    public private(set) var channelDetails: ChannelResponse?
-
-    /// Backing store for `isConnected`. Always access through the `isConnected` computed property
-    /// (read) and `setConnected(_:)` (write) so it is serialized via `stateLock` — it is mutated
-    /// from Starscream callbacks, the heartbeat timer, and the ConnectionManager delegate, and is
-    /// read as the reconnect gate, so it must not be a bare cross-thread `Bool`.
-    private var _isConnected: Bool = false
-    public var isConnected: Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        return _isConnected
+    /// Every mutable field of the client. `HawkClient` is touched from the main thread
+    /// (Starscream callbacks, the heartbeat timer), from the `ConnectionManager` actor (delegate
+    /// calls), from unstructured `Task`s (recovery, renewal) and from the consumer's own
+    /// executor (`connect`, `disconnect`, `updateToken`, property reads). All of these fields are
+    /// therefore kept in one `Locked` value and are only read or written inside `state.withLock`.
+    private struct MutableState {
+        var isConnected = false
+        var authToken: String
+        var channelDetails: ChannelResponse?
+        /// Starscream's `WebSocket` is not `Sendable`. The lock only guards the stored reference;
+        /// `connect()`/`disconnect()`/`delegate` are used on it after it is taken out, from the
+        /// calling thread (main, or the `ConnectionManager` actor). That is unchanged from
+        /// before this field was locked: `WebSocket` hops its engine work onto its own queues
+        /// and delivers events on its `callbackQueue` (main), but it doesn't promise to be
+        /// thread-safe, so off-main `delegate = nil` / `connect()` remain a known, pre-existing
+        /// cross-thread use (weak-reference stores themselves are atomic).
+        var socket: WebSocket?
+        /// Only scheduled, invalidated and replaced on the main thread (see `startTimer`,
+        /// `clearTimerIfExist`, `deinit`); the lock only guards the stored reference.
+        var heartbeatTimer: Timer?
+        var userDisconnect = false
+        /// Set when the user explicitly calls disconnect(); suppresses auto-reconnect on
+        /// wake/network restore.
+        var userIntentDisconnected = false
+        /// Track if this is a reconnection for subscription preservation.
+        var isReconnection = false
+        var wasConnectedBefore = false
+        var lifecycleHooks = ConnectionLifecycleHooks()
+        #if DEBUG
+        var renewalWorkOverride: (@Sendable () async throws -> Void)?
+        var timerClearObserver: (@Sendable (Bool) -> Void)?
+        #endif
     }
 
-    /// Serializes access to the plain-stored state that is touched from multiple executors:
-    /// `_authToken` (written by consumers via `updateToken`, read on URLSession/recovery threads),
-    /// `_isConnected` (written from Starscream callbacks / heartbeat / delegate, read as the
-    /// reconnect gate), and — in DEBUG only — `_renewalWorkOverrideStorage`. Without this lock those
-    /// reads/writes race. (Single-flight renewal is handled by the `renewalCoordinator` actor, not
-    /// this lock.)
-    private let stateLock = NSLock()
+    /// Serializes all mutable state (see `MutableState`). Never hold it while calling out to
+    /// consumer code (lifecycle hooks, publishers) or to the socket: `NSLock` isn't recursive.
+    /// (Single-flight renewal is handled by the `renewalCoordinator` actor, not this lock.)
+    private let state: Locked<MutableState>
 
-    /// Backing store for `authToken`. Always access through the `authToken` computed property so
-    /// reads/writes go through `stateLock`.
-    private var _authToken: String
+    public var channelDetails: ChannelResponse? {
+        state.withLock { $0.channelDetails }
+    }
+
+    public var isConnected: Bool {
+        state.withLock { $0.isConnected }
+    }
+
+    /// Lifecycle hooks. Reads and writes are serialized; the hooks are invoked from the main
+    /// thread (socket events) and from the `ConnectionManager` actor (errors), never under the
+    /// client's lock, so they must be `@Sendable`.
+    ///
+    /// Assigning one member (`client.lifecycleHooks.onError = ...`) is a get followed by a set,
+    /// not one atomic step: set the hooks from a single place (e.g. before `connect()`), or
+    /// build a `ConnectionLifecycleHooks` and assign it whole.
+    public var lifecycleHooks: ConnectionLifecycleHooks {
+        get { state.withLock { $0.lifecycleHooks } }
+        set {
+            // Swap under the lock but release the old hooks after it: their captures may run a
+            // deinit that touches this client, and NSLock isn't recursive.
+            let old = state.withLock { state in
+                defer { state.lifecycleHooks = newValue }
+                return state.lifecycleHooks
+            }
+            _ = old
+        }
+    }
+
+    private var userDisconnect: Bool { state.withLock { $0.userDisconnect } }
+    private var userIntentDisconnected: Bool { state.withLock { $0.userIntentDisconnected } }
 
     /// Coordinates single-flight channel renewal so that concurrent recovery triggers (duplicate
     /// close events, a 401 error, and the manager's renewal request racing each other) await one
@@ -82,33 +141,15 @@ public class HawkClient: WebSocketDelegate {
     /// there is no "completed-but-not-yet-cleared" window for a stale result to be reused.
     private let renewalCoordinator = RenewalCoordinator()
 
-    #if DEBUG
-    /// Backing storage for the `_renewalWorkOverride` test seam. Guarded by `stateLock`.
-    private var _renewalWorkOverrideStorage: (@Sendable () async throws -> Void)?
-    private var _timerClearObserverStorage: (@Sendable (Bool) -> Void)?
-    #endif
-
-    private var host: String
+    private let host: String
     
     private let subscriptions = HawkSubscriptions()
 
-    private var socket: WebSocket?
-    private var heartbeatTimer: Timer?
-
-    private var userDisconnect = false
-    
-    // Configuration and lifecycle hooks
+    // Configuration
     public let configuration: HawkClientConfiguration
-    public var lifecycleHooks = ConnectionLifecycleHooks()
     
     // Connection manager for resilience features
-    private var connectionManager: ConnectionManager?
-    
-    // Track if this is a reconnection for subscription preservation
-    private var isReconnection = false
-    private var wasConnectedBefore = false
-    /// Set when the user explicitly calls disconnect() — suppresses auto-reconnect on wake/network restore
-    private var userIntentDisconnected = false
+    private let connectionManager: ConnectionManager?
     
     /// Actor-isolated readiness gate. Serializes all reads/writes to readiness state,
     /// eliminating data races on concurrent connect() calls during startup.
@@ -190,28 +231,40 @@ public class HawkClient: WebSocketDelegate {
     }
 
     public var notificationMessage: AnyPublisher<EventPayload, Never> {
-        internalNotificationMessage.eraseToAnyPublisher()
+        subjects.notificationMessage.eraseToAnyPublisher()
     }
     public var socketEvent: AnyPublisher<HawkEvent, Never> {
-        internalSocketEvent.eraseToAnyPublisher()
+        subjects.socketEvent.eraseToAnyPublisher()
     }
     
     // New publishers for resilience events
     public var stateTransition: AnyPublisher<StateTransitionEvent, Never> {
-        internalStateTransition.eraseToAnyPublisher()
+        subjects.stateTransition.eraseToAnyPublisher()
     }
     public var networkStatus: AnyPublisher<NetworkStatusEvent, Never> {
-        internalNetworkStatus.eraseToAnyPublisher()
+        subjects.networkStatus.eraseToAnyPublisher()
     }
     public var connectionHealth: AnyPublisher<ConnectionHealthEvent, Never> {
-        internalConnectionHealth.eraseToAnyPublisher()
+        subjects.connectionHealth.eraseToAnyPublisher()
     }
 
-    private let internalSocketEvent = PassthroughSubject<HawkEvent, Never>()
-    private let internalNotificationMessage = PassthroughSubject<EventPayload, Never>()
-    private let internalStateTransition = PassthroughSubject<StateTransitionEvent, Never>()
-    private let internalNetworkStatus = PassthroughSubject<NetworkStatusEvent, Never>()
-    private let internalConnectionHealth = PassthroughSubject<ConnectionHealthEvent, Never>()
+    /// The subjects behind the public publishers.
+    ///
+    /// Safety invariant for `@unchecked Sendable`: Combine doesn't mark `PassthroughSubject`
+    /// `Sendable`, but its `send` and `subscribe` are internally synchronized, and the client has
+    /// always sent on these subjects from the main thread, the `ConnectionManager` actor and
+    /// unstructured tasks. The subjects are `let`s created once in `init` and never replaced,
+    /// and every element type is `Sendable`. Delivery happens on the sending thread, as before:
+    /// subscribers that need a particular thread use `receive(on:)`.
+    private struct Subjects: @unchecked Sendable {
+        let socketEvent = PassthroughSubject<HawkEvent, Never>()
+        let notificationMessage = PassthroughSubject<EventPayload, Never>()
+        let stateTransition = PassthroughSubject<StateTransitionEvent, Never>()
+        let networkStatus = PassthroughSubject<NetworkStatusEvent, Never>()
+        let connectionHealth = PassthroughSubject<ConnectionHealthEvent, Never>()
+    }
+
+    private let subjects = Subjects()
 
     // constants
     private let topicLimit = 1000
@@ -221,7 +274,7 @@ public class HawkClient: WebSocketDelegate {
     private let systemTopics = ["channel.metadata", "v2.system.socket_closing"]
 
     public init(token: String, host: String, configuration: HawkClientConfiguration = .default) {
-        self._authToken = token
+        self.state = Locked(MutableState(authToken: token))
         self.host = host
         self.configuration = configuration
         
@@ -235,13 +288,13 @@ public class HawkClient: WebSocketDelegate {
             guard let self = self else { return }
             await manager.setDelegate(self)
             await manager.onStateTransition { [weak self] event in
-                self?.internalStateTransition.send(event)
+                self?.subjects.stateTransition.send(event)
             }
             await manager.onNetworkStatus { [weak self] event in
-                self?.internalNetworkStatus.send(event)
+                self?.subjects.networkStatus.send(event)
             }
             await manager.onConnectionHealth { [weak self] event in
-                self?.internalConnectionHealth.send(event)
+                self?.subjects.connectionHealth.send(event)
             }
             // Signal that the manager is fully wired — unblocks any pending connect() calls
             self.resolveReady()
@@ -251,17 +304,22 @@ public class HawkClient: WebSocketDelegate {
     deinit {
         // Cancel timers and close socket synchronously. The timer was scheduled on the main run
         // loop, so it must be invalidated there (deinit may run on any thread).
-        if let timer = heartbeatTimer {
+        let (timer, socket) = state.withLock { state in
+            defer { state.heartbeatTimer = nil; state.socket = nil }
+            return (state.heartbeatTimer, state.socket)
+        }
+        if let timer {
             if Thread.isMainThread {
                 timer.invalidate()
             } else {
+                // Timer isn't Sendable; this is the last reference (the client is going away),
+                // and it is only touched again on main, where it was scheduled.
+                nonisolated(unsafe) let timer = timer
                 DispatchQueue.main.async { timer.invalidate() }
             }
         }
-        heartbeatTimer = nil
         socket?.delegate = nil
         socket?.disconnect()
-        socket = nil
         // Shut down ConnectionManager monitors asynchronously
         let manager = connectionManager
         Task {
@@ -271,10 +329,10 @@ public class HawkClient: WebSocketDelegate {
 
     /// Thread-safe accessor for the bearer token. Reads happen on request-building / recovery
     /// threads; writes happen via `updateToken` on the consumer's thread. Both go through
-    /// `stateLock` so the `String` is never read while being written.
+    /// `state` so the `String` is never read while being written.
     private var authToken: String {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _authToken }
-        set { stateLock.lock(); defer { stateLock.unlock() }; _authToken = newValue }
+        get { state.withLock { $0.authToken } }
+        set { state.withLock { $0.authToken = newValue } }
     }
 
     /// Update the bearer token used for channel creation/renewal and topic subscriptions.
@@ -284,15 +342,14 @@ public class HawkClient: WebSocketDelegate {
     /// avoids having to recreate the client just to pick up a new token, and prevents the
     /// connection from getting stuck in a terminal `.failed`/401 state after rotation.
     ///
-    /// Thread-safe: the write is serialized with token reads via `stateLock`.
+    /// Thread-safe: the write is serialized with token reads via `state`.
     public func updateToken(_ newToken: String) {
         authToken = newToken
     }
 
-    /// Serialized writer for `_isConnected` (see `isConnected`).
+    /// Serialized writer for `isConnected`.
     private func setConnected(_ value: Bool) {
-        stateLock.lock(); defer { stateLock.unlock() }
-        _isConnected = value
+        state.withLock { $0.isConnected = value }
     }
 
     private func resolveReady() {
@@ -331,10 +388,13 @@ public class HawkClient: WebSocketDelegate {
     }
 
     private func closeSocket() {
+        let socket = state.withLock { state in
+            defer { state.socket = nil }
+            return state.socket
+        }
         if let socket {
             socket.delegate = nil
             socket.disconnect()
-            self.socket = nil
         }
     }
 
@@ -345,11 +405,10 @@ public class HawkClient: WebSocketDelegate {
             }
             closeSocket()
             let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
-            socket = WebSocket(request: request)
-            if let socket {
-                socket.delegate = self
-                socket.connect()
-            }
+            let socket = WebSocket(request: request)
+            socket.delegate = self
+            state.withLock { $0.socket = socket }
+            socket.connect()
         } else {
             throw HawkError.missingChannel
         }
@@ -366,8 +425,10 @@ public class HawkClient: WebSocketDelegate {
         lifecycleHooks.beforeConnection?()
         
         // Clear both disconnect flags when user explicitly connects
-        userDisconnect = false
-        userIntentDisconnected = false
+        state.withLock {
+            $0.userDisconnect = false
+            $0.userIntentDisconnected = false
+        }
         await connectionManager?.setUserIntentDisconnected(false)
         
         // Ensure channel exists and is valid
@@ -396,9 +457,15 @@ public class HawkClient: WebSocketDelegate {
         // server socket_closing, or Starscream reconnect hint must NOT tear the socket down again
         // or enqueue a redundant failure. `isConnected` flips back to true only on `.connected`,
         // so this naturally coalesces reconnect storms without any sticky flag to leak.
-        guard isConnected else { return }
+        // Check and clear the flag in one locked step, so two racing triggers can't both tear
+        // the socket down and enqueue a failure.
+        let (wasConnected, socket) = state.withLock { state -> (Bool, WebSocket?) in
+            guard state.isConnected else { return (false, nil) }
+            state.isConnected = false
+            return (true, state.socket)
+        }
+        guard wasConnected else { return }
         socket?.disconnect()
-        setConnected(false)
         Task { [weak self] in
             guard let self = self else { return }
             // Final atomic intent check — both local and manager-level — right before dispatch
@@ -437,39 +504,49 @@ public class HawkClient: WebSocketDelegate {
         _timerClearObserver?(Thread.isMainThread)
         #endif
         // clear previous timer
-        if heartbeatTimer != nil {
-            heartbeatTimer?.invalidate()
-            heartbeatTimer = nil
+        let timer = state.withLock { state in
+            defer { state.heartbeatTimer = nil }
+            return state.heartbeatTimer
         }
+        timer?.invalidate()
     }
 
     /// Main thread only.
     private func startTimer() {
         clearTimerIfExist()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: configuration.heartbeatTimeout, repeats: false) {[weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: configuration.heartbeatTimeout, repeats: false) {[weak self] _ in
             print("Hawk heartbeat expired!")
             self?.reconnect()
         }
+        state.withLock { $0.heartbeatTimer = timer }
     }
 
     public func disconnect() async {
-        userDisconnect = true
-        userIntentDisconnected = true
+        state.withLock {
+            $0.userDisconnect = true
+            $0.userIntentDisconnected = true
+        }
         await connectionManager?.handleUserDisconnect()
-        socket?.disconnect()
+        state.withLock { $0.socket }?.disconnect()
     }
 
     public func didReceive(event: Starscream.WebSocketEvent, client: Starscream.WebSocketClient) {
         switch event {
         case .connected(let headers):
             setConnected(true)
-            internalSocketEvent.send(.connectionState(isConnected: isConnected, headers: headers))
+            subjects.socketEvent.send(.connectionState(isConnected: true, headers: headers))
             print("websocket is connected: \(headers)")
             startTimer()
-            userDisconnect = false
+            // Read the reconnection flags and mark that we've been connected at least once, in
+            // one locked step.
+            let isResubscribeNeeded = state.withLock { state in
+                state.userDisconnect = false
+                defer { state.wasConnectedBefore = true }
+                return state.isReconnection && state.wasConnectedBefore
+            }
             
             // Check if this is a reconnection and resubscribe to preserved topics
-            if isReconnection && wasConnectedBefore {
+            if isResubscribeNeeded {
                 Task {
                     let preservedTopics = await subscriptions.getAll()
                     if !preservedTopics.isEmpty {
@@ -482,12 +559,9 @@ public class HawkClient: WebSocketDelegate {
                             print("Failed to resubscribe to preserved topics: \(error)")
                         }
                     }
-                    isReconnection = false
+                    self.state.withLock { $0.isReconnection = false }
                 }
             }
-            
-            // Mark that we've been connected at least once
-            wasConnectedBefore = true
             
             // Notify ConnectionManager of successful connection
             Task {
@@ -499,7 +573,7 @@ public class HawkClient: WebSocketDelegate {
 
         case .disconnected(let reason, let code):
             setConnected(false)
-            internalSocketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             print("websocket is disconnected: \(reason) with code: \(code)")
             clearTimerIfExist()
             handleUnexpectedClose(reason: "Reconnect after unexpected disconnect")
@@ -516,9 +590,9 @@ public class HawkClient: WebSocketDelegate {
                     // let heartbeat fall through
                     return
                 }
-                internalNotificationMessage.send(EventPayload(topic: topicName, message: json))
+                subjects.notificationMessage.send(EventPayload(topic: topicName, message: json))
             } else {
-                internalSocketEvent.send(.error(error: HawkError.invalidMessage(message: "Event has no 'topicName' field: \"\(string)\"")))
+                subjects.socketEvent.send(.error(error: HawkError.invalidMessage(message: "Event has no 'topicName' field: \"\(string)\"")))
             }
         case .binary(let data):
             print("Received data: \(data.count)")
@@ -537,12 +611,12 @@ public class HawkClient: WebSocketDelegate {
         case .cancelled:
             setConnected(false)
             clearTimerIfExist()
-            internalSocketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
 
         case .error(let error):
             handleError(error)
             setConnected(false)
-            internalSocketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             clearTimerIfExist()
             
             // Normalize HTTP upgrade errors into typed HawkErrors before routing through manager.
@@ -562,10 +636,10 @@ public class HawkClient: WebSocketDelegate {
                 effectiveError = error ?? HawkError.clientError(message: "Unknown WebSocket error")
             }
             
-            internalSocketEvent.send(.error(error: effectiveError))
+            subjects.socketEvent.send(.error(error: effectiveError))
             
             // Mark as reconnection for subscription preservation
-            isReconnection = true
+            state.withLock { $0.isReconnection = true }
             
             // Route failures through ConnectionManager, but only if user hasn't explicitly disconnected.
             // Teardown-triggered errors (e.g. socket closed during disconnect) should not enter retry pipeline.
@@ -595,7 +669,7 @@ public class HawkClient: WebSocketDelegate {
             // fired (up to heartbeatTimeout seconds later). Treat it like an unexpected
             // disconnect so recovery kicks in immediately.
             setConnected(false)
-            internalSocketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             clearTimerIfExist()
             handleUnexpectedClose(reason: "Reconnect after peer closed connection")
         }
@@ -616,7 +690,7 @@ public class HawkClient: WebSocketDelegate {
         // failure count nor run overlapping renewals.
 
         // Mark as reconnection to trigger subscription preservation on the next connect.
-        isReconnection = true
+        state.withLock { $0.isReconnection = true }
 
         if !isValidChannel() {
             // Expired channel: renew first, then trigger recovery via unified pipeline.
@@ -786,8 +860,9 @@ public class HawkClient: WebSocketDelegate {
                 do {
                     let decoder = JSONDecoder()
                     decoder.dateDecodingStrategy = .customISO8601
-                    channelDetails = try decoder.decode(ChannelResponse.self, from: data)
-                    print("channel expires on \(channelDetails!.expires)")
+                    let channel = try decoder.decode(ChannelResponse.self, from: data)
+                    state.withLock { $0.channelDetails = channel }
+                    print("channel expires on \(channel.expires)")
                 } catch {
                     throw HawkError.unableToCreateChannel(message: "Unable to decode response", statusCode: nil)
                 }
@@ -832,7 +907,7 @@ extension HawkClient: ConnectionManagerDelegate {
     
     func reportError(_ error: ErrorReportingHandler.EnrichedError) {
         // Publish enriched error through socketEvent publisher
-        internalSocketEvent.send(.error(error: error.originalError))
+        subjects.socketEvent.send(.error(error: error.originalError))
         
         // Invoke error lifecycle hook if registered
         lifecycleHooks.onError?(error.originalError)
@@ -911,14 +986,20 @@ extension HawkClient {
     /// Test seam: replaces the network channel-renewal work so tests can count renewals and fail
     /// deterministically without DNS/network. Not part of the public API.
     var _renewalWorkOverride: (@Sendable () async throws -> Void)? {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _renewalWorkOverrideStorage }
-        set { stateLock.lock(); defer { stateLock.unlock() }; _renewalWorkOverrideStorage = newValue }
+        get { state.withLock { $0.renewalWorkOverride } }
+        set {
+            let old = state.withLock { s in defer { s.renewalWorkOverride = newValue }; return s.renewalWorkOverride }
+            _ = old // released outside the lock
+        }
     }
 
     /// Test seam: called at the top of `clearTimerIfExist` with `Thread.isMainThread`.
     var _timerClearObserver: (@Sendable (Bool) -> Void)? {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _timerClearObserverStorage }
-        set { stateLock.lock(); defer { stateLock.unlock() }; _timerClearObserverStorage = newValue }
+        get { state.withLock { $0.timerClearObserver } }
+        set {
+            let old = state.withLock { s in defer { s.timerClearObserver = newValue }; return s.timerClearObserver }
+            _ = old // released outside the lock
+        }
     }
 
     /// Test seam: runs the private `startTimer()`. Call on the main thread only.
@@ -935,7 +1016,7 @@ extension HawkClient {
 extension HawkClient {
     /// Inject channel details so close/recovery paths (which require a channel) can run in tests.
     func _setChannelDetailsForTesting(_ channel: ChannelResponse?) {
-        channelDetails = channel
+        state.withLock { $0.channelDetails = channel }
     }
 
     /// The current bearer token, read through the same lock as production reads.

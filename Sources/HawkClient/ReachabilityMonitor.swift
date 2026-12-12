@@ -4,7 +4,7 @@ import Network
 /// Actor that monitors network reachability and detects network type changes
 public actor ReachabilityMonitor {
     /// Represents the current network connectivity status
-    public enum NetworkStatus: Equatable {
+    public enum NetworkStatus: Equatable, Sendable {
         case unavailable
         case wifi
         case cellular

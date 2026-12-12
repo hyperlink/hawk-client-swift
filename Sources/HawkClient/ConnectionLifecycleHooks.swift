@@ -19,36 +19,36 @@ import Foundation
 /// }
 /// client.lifecycleHooks = hooks
 /// ```
-public struct ConnectionLifecycleHooks {
+public struct ConnectionLifecycleHooks: Sendable {
     /// Called before a connection attempt is initiated.
     ///
     /// Use this hook to perform any setup or logging before the connection starts.
-    public var beforeConnection: (() -> Void)?
+    public var beforeConnection: (@Sendable () -> Void)?
     
     /// Called after a connection attempt completes.
     ///
     /// - Parameter success: `true` if the connection was successful, `false` if it failed.
-    public var afterConnection: ((Bool) -> Void)?
+    public var afterConnection: (@Sendable (Bool) -> Void)?
     
     /// Called before the connection is disconnected.
     ///
     /// Use this hook to perform cleanup or save state before disconnection.
-    public var beforeDisconnection: (() -> Void)?
+    public var beforeDisconnection: (@Sendable () -> Void)?
     
     /// Called when the application enters suspended state.
     ///
     /// This occurs when the app moves to the background or the system suspends.
-    public var onSuspend: (() -> Void)?
+    public var onSuspend: (@Sendable () -> Void)?
     
     /// Called when the application resumes from suspended state.
     ///
     /// This occurs when the app returns to the foreground or the system wakes.
-    public var onResume: (() -> Void)?
+    public var onResume: (@Sendable () -> Void)?
     
     /// Called when a connection error occurs.
     ///
     /// - Parameter error: The error that occurred during connection operations.
-    public var onError: ((Error) -> Void)?
+    public var onError: (@Sendable (Error) -> Void)?
     
     /// Creates a new instance with all hooks set to `nil`.
     public init() {}
