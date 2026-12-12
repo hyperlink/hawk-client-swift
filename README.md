@@ -25,9 +25,19 @@ A Swift WebSocket notification client for iOS, macOS, and tvOS. Connects to Hawk
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/hyperlink/hawk-client-swift", .upToNextMinor(from: "3.0.0"))
+    .package(url: "https://github.com/hyperlink/hawk-client-swift", .upToNextMajor(from: "4.0.0"))
 ]
 ```
+
+## Migration from 3.x
+
+4.0.0 makes the client safe to share across actors in Swift 6. Breaking changes:
+
+1. **Swift 6.0+ toolchain (Xcode 16+).** The package uses swift-tools-version 6.0 and builds in Swift 6 language mode. Platforms are unchanged.
+2. **`HawkClient` is `Sendable` and `final`.** In Swift 6 mode, drop any `@preconcurrency import HawkClient`: awaiting the client from the main actor or another actor no longer warns or errors.
+3. **Lifecycle hook closures are `@Sendable`.** A hook that mutates a captured `var` or touches main-actor state stops compiling in Swift 6 mode. Hop with `Task { @MainActor in ... }`, or guard the state with a lock. See [Lifecycle hooks](#lifecycle-hooks).
+
+These public types are now `Sendable`: `HawkEvent`, `HawkClient.HawkError`, `HawkClient.EventPayload`, `HawkClientConfiguration`, `ConnectionLifecycleHooks`, `ConnectionState`, `StateTransitionEvent`, `NetworkStatusEvent`, `ConnectionHealthEvent`, `ChannelResponse`, `ReachabilityMonitor.NetworkStatus` and `TelemetryCollector.ConnectionMetrics`.
 
 ## Migration from 2.x
 
