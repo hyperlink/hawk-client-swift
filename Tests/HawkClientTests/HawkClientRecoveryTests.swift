@@ -24,17 +24,15 @@ private actor CallCounter {
 /// Records `ConnectionManagerDelegate` callbacks. Delegate methods are invoked from the manager
 /// actor's executor, so a lock guards the counters.
 private final class RecordingDelegate: ConnectionManagerDelegate {
-    private let lock = NSLock()
-    private var _renewalRequestCount = 0
-    var renewalRequestCount: Int { lock.lock(); defer { lock.unlock() }; return _renewalRequestCount }
+    private let _renewalRequestCount = Locked(0)
+    var renewalRequestCount: Int { _renewalRequestCount.withLock { $0 } }
 
     func performConnection() {}
     func closeStaleConnection() {}
     func pauseHeartbeat() {}
     func reportError(_ error: ErrorReportingHandler.EnrichedError) {}
     func attemptChannelRenewal() {
-        lock.lock(); defer { lock.unlock() }
-        _renewalRequestCount += 1
+        _renewalRequestCount.withLock { $0 += 1 }
     }
 }
 

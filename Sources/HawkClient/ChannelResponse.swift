@@ -39,7 +39,7 @@ extension JSONDecoder.DateDecodingStrategy {
 }
 
 // MARK: - ChannelResponse
-public struct ChannelResponse: Codable {
+public struct ChannelResponse: Codable, Sendable {
     public let connectURI, id: String
     public let expires: Date
 

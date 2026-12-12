@@ -6,7 +6,7 @@ import Foundation
 /// from HawkClient without creating a circular dependency. The ConnectionManager
 /// orchestrates connection lifecycle but delegates actual WebSocket operations
 /// to the HawkClient implementation.
-protocol ConnectionManagerDelegate: AnyObject {
+protocol ConnectionManagerDelegate: AnyObject, Sendable {
     /// Perform the actual WebSocket connection
     ///
     /// Called by ConnectionManager when it's time to establish a connection.

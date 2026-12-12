@@ -1,7 +1,7 @@
 import Foundation
 
 /// Event published when a connection state transition occurs
-public struct StateTransitionEvent {
+public struct StateTransitionEvent: Sendable {
     /// The state the connection transitioned from
     public let from: ConnectionState
     
@@ -33,7 +33,7 @@ public struct StateTransitionEvent {
 }
 
 /// Event published when network status changes
-public struct NetworkStatusEvent {
+public struct NetworkStatusEvent: Sendable {
     /// The current network status
     public let status: ReachabilityMonitor.NetworkStatus
     
@@ -55,7 +55,7 @@ public struct NetworkStatusEvent {
 }
 
 /// Event published when connection health degrades or recovers
-public struct ConnectionHealthEvent {
+public struct ConnectionHealthEvent: Sendable {
     /// Indicates whether the connection is in a degraded state
     public let isDegraded: Bool
     

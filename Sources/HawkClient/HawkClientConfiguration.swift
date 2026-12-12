@@ -1,7 +1,7 @@
 import Foundation
 
 /// Configuration object for customizing HawkClient behavior
-public struct HawkClientConfiguration {
+public struct HawkClientConfiguration: Sendable {
     /// Timeout duration for heartbeat messages (must be between 5 and 300 seconds)
     public let heartbeatTimeout: TimeInterval
     
