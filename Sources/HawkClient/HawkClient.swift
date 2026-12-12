@@ -73,11 +73,13 @@ public final class HawkClient: WebSocketDelegate, Sendable {
         var isConnected = false
         var authToken: String
         var channelDetails: ChannelResponse?
-        /// Starscream's `WebSocket` is not `Sendable`. The reference is swapped only under the
-        /// lock; `connect()`/`disconnect()` are called on it after it is taken out, from the
-        /// thread that took it. This is how the client always drove the socket: `WebSocket`
-        /// hops its own work onto its engine/transport queues, and delivers events on its
-        /// `callbackQueue` (main).
+        /// Starscream's `WebSocket` is not `Sendable`. The lock only guards the stored reference;
+        /// `connect()`/`disconnect()`/`delegate` are used on it after it is taken out, from the
+        /// calling thread (main, or the `ConnectionManager` actor). That is unchanged from
+        /// before this field was locked: `WebSocket` hops its engine work onto its own queues
+        /// and delivers events on its `callbackQueue` (main), but it doesn't promise to be
+        /// thread-safe, so off-main `delegate = nil` / `connect()` remain a known, pre-existing
+        /// cross-thread use (weak-reference stores themselves are atomic).
         var socket: WebSocket?
         /// Only scheduled, invalidated and replaced on the main thread (see `startTimer`,
         /// `clearTimerIfExist`, `deinit`); the lock only guards the stored reference.
@@ -114,7 +116,15 @@ public final class HawkClient: WebSocketDelegate, Sendable {
     /// client's lock, so they must be `@Sendable`.
     public var lifecycleHooks: ConnectionLifecycleHooks {
         get { state.withLock { $0.lifecycleHooks } }
-        set { state.withLock { $0.lifecycleHooks = newValue } }
+        set {
+            // Swap under the lock but release the old hooks after it: their captures may run a
+            // deinit that touches this client, and NSLock isn't recursive.
+            let old = state.withLock { state in
+                defer { state.lifecycleHooks = newValue }
+                return state.lifecycleHooks
+            }
+            _ = old
+        }
     }
 
     private var userDisconnect: Bool { state.withLock { $0.userDisconnect } }
@@ -973,13 +983,19 @@ extension HawkClient {
     /// deterministically without DNS/network. Not part of the public API.
     var _renewalWorkOverride: (@Sendable () async throws -> Void)? {
         get { state.withLock { $0.renewalWorkOverride } }
-        set { state.withLock { $0.renewalWorkOverride = newValue } }
+        set {
+            let old = state.withLock { s in defer { s.renewalWorkOverride = newValue }; return s.renewalWorkOverride }
+            _ = old // released outside the lock
+        }
     }
 
     /// Test seam: called at the top of `clearTimerIfExist` with `Thread.isMainThread`.
     var _timerClearObserver: (@Sendable (Bool) -> Void)? {
         get { state.withLock { $0.timerClearObserver } }
-        set { state.withLock { $0.timerClearObserver = newValue } }
+        set {
+            let old = state.withLock { s in defer { s.timerClearObserver = newValue }; return s.timerClearObserver }
+            _ = old // released outside the lock
+        }
     }
 
     /// Test seam: runs the private `startTimer()`. Call on the main thread only.
