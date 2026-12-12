@@ -114,6 +114,10 @@ public final class HawkClient: WebSocketDelegate, Sendable {
     /// Lifecycle hooks. Reads and writes are serialized; the hooks are invoked from the main
     /// thread (socket events) and from the `ConnectionManager` actor (errors), never under the
     /// client's lock, so they must be `@Sendable`.
+    ///
+    /// Assigning one member (`client.lifecycleHooks.onError = ...`) is a get followed by a set,
+    /// not one atomic step: set the hooks from a single place (e.g. before `connect()`), or
+    /// build a `ConnectionLifecycleHooks` and assign it whole.
     public var lifecycleHooks: ConnectionLifecycleHooks {
         get { state.withLock { $0.lifecycleHooks } }
         set {
@@ -530,7 +534,7 @@ public final class HawkClient: WebSocketDelegate, Sendable {
         switch event {
         case .connected(let headers):
             setConnected(true)
-            subjects.socketEvent.send(.connectionState(isConnected: isConnected, headers: headers))
+            subjects.socketEvent.send(.connectionState(isConnected: true, headers: headers))
             print("websocket is connected: \(headers)")
             startTimer()
             // Read the reconnection flags and mark that we've been connected at least once, in
@@ -569,7 +573,7 @@ public final class HawkClient: WebSocketDelegate, Sendable {
 
         case .disconnected(let reason, let code):
             setConnected(false)
-            subjects.socketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             print("websocket is disconnected: \(reason) with code: \(code)")
             clearTimerIfExist()
             handleUnexpectedClose(reason: "Reconnect after unexpected disconnect")
@@ -607,12 +611,12 @@ public final class HawkClient: WebSocketDelegate, Sendable {
         case .cancelled:
             setConnected(false)
             clearTimerIfExist()
-            subjects.socketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
 
         case .error(let error):
             handleError(error)
             setConnected(false)
-            subjects.socketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             clearTimerIfExist()
             
             // Normalize HTTP upgrade errors into typed HawkErrors before routing through manager.
@@ -665,7 +669,7 @@ public final class HawkClient: WebSocketDelegate, Sendable {
             // fired (up to heartbeatTimeout seconds later). Treat it like an unexpected
             // disconnect so recovery kicks in immediately.
             setConnected(false)
-            subjects.socketEvent.send(.connectionState(isConnected: isConnected))
+            subjects.socketEvent.send(.connectionState(isConnected: false))
             clearTimerIfExist()
             handleUnexpectedClose(reason: "Reconnect after peer closed connection")
         }

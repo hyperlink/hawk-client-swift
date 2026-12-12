@@ -4,7 +4,7 @@ A Swift WebSocket notification client for iOS, macOS, and tvOS. Connects to Hawk
 
 ## Requirements
 
-- Swift 5.7+
+- Swift 6.0+ (Xcode 16+). The package builds in Swift 6 language mode, and `HawkClient` and its public types are `Sendable`.
 - iOS 16+ / macOS 12+ / tvOS 13+
 
 ## Features
@@ -139,6 +139,8 @@ client.socketEvent
 ```
 
 ### Lifecycle hooks
+
+Hooks are `@Sendable` closures and may run off the main thread: `beforeConnection` runs inside `connect()` on the concurrency thread pool, `afterConnection` on the main thread, and `onError` on the client's internal connection actor. To update main-actor state, hop with `Task { @MainActor in ... }`. Set the hooks from one place, for example before calling `connect()`.
 
 ```swift
 client.lifecycleHooks.beforeConnection = {
